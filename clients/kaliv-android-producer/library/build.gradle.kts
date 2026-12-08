@@ -22,12 +22,12 @@ android {
 dependencies {
     api("dk.kaliv.visionrig:kaliv-producer-core:0.1.0")
 
-    implementation("androidx.camera:camera-core:1.6.2")
-    implementation("androidx.camera:camera-camera2:1.6.2")
-    implementation("androidx.camera:camera-lifecycle:1.6.2")
+    implementation("androidx.camera:camera-core:1.7.0")
+    implementation("androidx.camera:camera-camera2:1.7.0")
+    implementation("androidx.camera:camera-lifecycle:1.7.0")
     implementation("androidx.core:core-ktx:1.19.1")
 
-    testImplementation("org.jetbrains.kotlin:kotlin-test-junit5:2.4.21")
+    testImplementation("org.jetbrains.kotlin:kotlin-test-junit5:2.5.0")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
     testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:6.1.3")
 }
