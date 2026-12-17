@@ -10,12 +10,23 @@ Implemented in this slice:
 - hardware-agnostic encoded-frame capture interface reusable by Android camera and Quest passthrough adapters;
 - Kotlin/JVM CI tests.
 
-## Known limitation: redirects (issue #181)
+## Redirects and origin pinning (issue #181)
 
-`VisionRigGatewayClient` defaults to `OkHttpClient()`, which follows HTTP
-redirects; a 307/308 from the configured gateway address would resend a frame
-POST (without `Authorization`) to another host. Until #181 is fixed, inject an
-`OkHttpClient` built with `followRedirects(false)` and `followSslRedirects(false)`.
+A frame is a camera image, so it must only ever reach the configured gateway.
+`VisionRigGatewayClient` therefore pins every client it is given, the default
+included:
+
+- redirects are switched off (`followRedirects(false)`,
+  `followSslRedirects(false)`), also on a client the caller injects;
+- a 3xx answer from any endpoint is a `ProducerProtocolException`, and a frame
+  that met one is recorded as dropped;
+- a network interceptor refuses any request whose scheme, host or port differs
+  from the gateway URL's before it is sent (`GatewayOriginRefusedException`,
+  surfaced as `ProducerProtocolException`, not as a transient outage).
+
+`GatewayRedirectTest` proves zero requests reach another host for 302/307/308
+on frames, capabilities and heartbeats, for an injected redirect-following
+client, and for a request rewritten to another host.
 
 Implemented on top of this core:
 - Android CameraX binding in `clients/kaliv-android-producer`;

@@ -5,7 +5,9 @@ import java.time.Instant
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
@@ -18,7 +20,7 @@ class VisionRigGatewayClient(
     private val sourceType: String,
     private val device: String? = null,
     private val stateStore: ProducerStateStore,
-    private val client: OkHttpClient = OkHttpClient(),
+    client: OkHttpClient = OkHttpClient(),
     private val capabilityRefreshSeconds: Double = 30.0,
     private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     private val utcNow: () -> String = { Instant.now().toString() },
@@ -30,6 +32,7 @@ class VisionRigGatewayClient(
 ) {
     private val baseUrl: HttpUrl
     private val bearerToken: String
+    private val client: OkHttpClient
 
     private data class CapabilitySnapshot(
         val capabilities: ProducerCapabilities,
@@ -56,6 +59,7 @@ class VisionRigGatewayClient(
         }
         baseUrl = parsed
         bearerToken = token
+        this.client = pinnedToGateway(client, parsed)
         stateStore.recover()
     }
 
@@ -220,6 +224,9 @@ class VisionRigGatewayClient(
 
         val response = try {
             client.newCall(request).execute()
+        } catch (exc: GatewayOriginRefusedException) {
+            stateStore.markDropped(reservation.sequence)
+            throw ProducerProtocolException(exc.message ?: "gateway origin refused", exc)
         } catch (exc: IOException) {
             val state = stateStore.markDropped(reservation.sequence)
             return SendResult(
@@ -242,6 +249,13 @@ class VisionRigGatewayClient(
                 stateStore.markDropped(reservation.sequence)
                 throw ProducerAuthenticationException(
                     "VisionRig gateway rejected producer credentials"
+                )
+            }
+            if (it.code in 300..399) {
+                stateStore.markDropped(reservation.sequence)
+                throw ProducerProtocolException(
+                    "VisionRig frame endpoint answered with a redirect (HTTP " +
+                        it.code + "); redirects are never followed"
                 )
             }
             if (it.code != 200) {
@@ -330,6 +344,8 @@ class VisionRigGatewayClient(
     private fun execute(request: Request) =
         try {
             client.newCall(request).execute()
+        } catch (exc: GatewayOriginRefusedException) {
+            throw ProducerProtocolException(exc.message ?: "gateway origin refused", exc)
         } catch (exc: IOException) {
             throw ProducerProtocolException("VisionRig gateway unavailable", exc)
         }
@@ -338,6 +354,12 @@ class VisionRigGatewayClient(
         if (code == 401 || code == 403) {
             throw ProducerAuthenticationException(
                 "VisionRig gateway rejected producer credentials"
+            )
+        }
+        if (code in 300..399) {
+            throw ProducerProtocolException(
+                "VisionRig " + label + " endpoint answered with a redirect (HTTP " +
+                    code + "); redirects are never followed"
             )
         }
         if (code != 200) {
@@ -349,4 +371,40 @@ class VisionRigGatewayClient(
 
     private fun Request.Builder.authorized(): Request.Builder =
         header("Authorization", "Bearer " + bearerToken)
+
+    companion object {
+        /**
+         * The client every gateway call goes through, whether the caller passed
+         * one or not (VisionRig #181).
+         *
+         * A frame or SensorPacket is a camera image. OkHttp follows redirects by
+         * default and keeps method and body on 307/308, so a wrong or hostile
+         * gateway address could make the producer resend a frame to another
+         * host. Redirects are therefore switched off on the caller's client too
+         * (a caller cannot switch them back on), a 3xx is a protocol error, and
+         * a network interceptor refuses any request whose scheme, host or port
+         * is not the configured gateway's, before a byte is written.
+         */
+        internal fun pinnedToGateway(client: OkHttpClient, gateway: HttpUrl): OkHttpClient =
+            client.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .addNetworkInterceptor(GatewayOriginGuard(gateway))
+                .build()
+    }
+}
+
+/** Thrown by [GatewayOriginGuard]; an IOException so OkHttp aborts the call cleanly. */
+class GatewayOriginRefusedException(message: String) : IOException(message)
+
+internal class GatewayOriginGuard(private val gateway: HttpUrl) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val url = chain.request().url
+        if (url.scheme != gateway.scheme || url.host != gateway.host || url.port != gateway.port) {
+            throw GatewayOriginRefusedException(
+                "VisionRig producer refused a request outside the configured gateway origin"
+            )
+        }
+        return chain.proceed(chain.request())
+    }
 }
