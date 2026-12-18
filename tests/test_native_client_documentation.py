@@ -48,3 +48,9 @@ def test_producer_docs_no_longer_claim_the_redirect_limitation() -> None:
         assert "currently does by default" not in text, path
         assert "#known-limitation-redirects-issue-181" not in text, path
 
+    # The Python producer accepts an injected httpx.Client, which may follow
+    # redirects; only its default transport does not (review of #212).
+    producer_docs = docs[ROOT / "docs" / "PRODUCER.md"]
+    assert "Neither client follows HTTP redirects" not in producer_docs
+    assert "default transport (`httpx.Client()`) does not follow HTTP redirects" in producer_docs
+
