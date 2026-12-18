@@ -23,7 +23,7 @@ dependencies {
 
     implementation("androidx.core:core-ktx:1.19.1")
 
-    testImplementation("org.jetbrains.kotlin:kotlin-test-junit5:2.4.21")
+    testImplementation("org.jetbrains.kotlin:kotlin-test-junit5:2.5.0")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
     testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:6.1.3")
 }

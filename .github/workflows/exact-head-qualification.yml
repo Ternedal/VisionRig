@@ -80,7 +80,7 @@ jobs:
         if: matrix.target != 'core'
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: ${{ matrix.target == 'core' && '8.10.2' || '9.6.0' }}
+          gradle-version: ${{ matrix.target == 'core' && '8.14.3' || '9.6.0' }}
       - name: Install Android SDK
         if: matrix.target != 'core'
         run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
