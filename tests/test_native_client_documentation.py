@@ -28,3 +28,29 @@ def test_native_client_status_matches_landed_modules() -> None:
     )
     assert "`clients/kaliv-android-producer`" in producer_docs
     assert "Meta Quest 3/3S Camera2 passthrough adapter" in producer_docs
+
+
+def test_producer_docs_no_longer_claim_the_redirect_limitation() -> None:
+    """Issue #181 was fixed in #211; the client docs must not say otherwise."""
+    docs = {
+        path: path.read_text(encoding="utf-8")
+        for path in (
+            ROOT / "docs" / "PRODUCER.md",
+            ROOT / "clients" / "kaliv-android-producer" / "README.md",
+            ROOT / "clients" / "kaliv-quest-producer" / "README.md",
+            ROOT / "clients" / "kaliv-producer-core" / "README.md",
+        )
+    }
+    core_readme = docs[ROOT / "clients" / "kaliv-producer-core" / "README.md"]
+    assert "## Transport and origin pinning (issue #181)" in core_readme
+    for path, text in docs.items():
+        assert "(follows redirects)" not in text, path
+        assert "currently does by default" not in text, path
+        assert "#known-limitation-redirects-issue-181" not in text, path
+
+    # The Python producer accepts an injected httpx.Client, which may follow
+    # redirects; only its default transport does not (review of #212).
+    producer_docs = docs[ROOT / "docs" / "PRODUCER.md"]
+    assert "Neither client follows HTTP redirects" not in producer_docs
+    assert "default transport (`httpx.Client()`) does not follow HTTP redirects" in producer_docs
+

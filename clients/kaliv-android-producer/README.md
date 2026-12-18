@@ -49,9 +49,10 @@ The app remains responsible for:
 - keeping the bearer token in an appropriate secret store;
 - never exposing the VisionRig gateway directly to the public internet.
 
-`create()` currently builds its gateway client with the default `OkHttpClient()`
-(follows redirects) and does not accept an injected client; see issue #181 and
-the [core README](../kaliv-producer-core/README.md#known-limitation-redirects-issue-181).
+`create()` uses the core's gateway client, which owns its own transport: it
+never follows redirects, never uses a proxy, refuses any request outside the
+configured gateway origin and runs no caller interceptors (issue #181, fixed in
+#211). See the [core README](../kaliv-producer-core/README.md#transport-and-origin-pinning-issue-181).
 
 The module deliberately does not own UI, identity, cognition, memory or action authority.
 
