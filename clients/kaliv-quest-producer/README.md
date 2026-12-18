@@ -26,10 +26,10 @@ Camera Access API exposes forward-facing RGB frames only on Quest 3 / Quest 3S.
 The app remains responsible for requesting runtime permissions before running
 the producer session.
 
-`KalivQuestProducerSession.create()` currently builds its gateway client with the
-default `OkHttpClient()` (follows redirects) and does not accept an injected
-client; see issue #181 and the
-[core README](../kaliv-producer-core/README.md#known-limitation-redirects-issue-181).
+`KalivQuestProducerSession.create()` uses the core's gateway client, which owns
+its own transport: it never follows redirects, never uses a proxy, refuses any
+request outside the configured gateway origin and runs no caller interceptors
+(issue #181, fixed in #211). See the [core README](../kaliv-producer-core/README.md#transport-and-origin-pinning-issue-181).
 
 
 ## Build and test
