@@ -14,32 +14,42 @@ Implemented in this slice:
 
 A frame is a camera image sent with the gateway's bearer token, so it must
 only ever reach the configured gateway. `VisionRigGatewayClient` therefore
-builds its own OkHttp transport instead of cloning the client it is given:
+owns its OkHttp transport and runs no caller code inside OkHttp's chain:
 
-- From the caller's `OkHttpClient` it takes only settings that cannot move the
-  destination: connect/read/write/call timeouts, retry-on-connection-failure,
-  the dispatcher (so the app can cancel calls) and its interceptors.
-- Everything that decides where bytes go, or makes extra requests, stays
-  OkHttp's default: system DNS, the default socket factory, platform TLS trust
-  and hostname verification, no authenticator, no proxy authenticator, no
-  cache. A custom `dns`, `socketFactory`, `authenticator`, `proxy` or
-  `proxySelector` on the injected client is ignored.
-- Redirects are off and proxies are off (`Proxy.NO_PROXY`, which also
-  overrides the system proxy selector).
-- A 3xx from any endpoint is a `ProducerProtocolException`; a frame that met
-  one is recorded as dropped.
-- Caller interceptors are fenced by an origin guard (scheme, host, port)
-  twice: as the last application interceptor, before a connection is opened,
-  and as the last network interceptor, on the request that goes on the wire.
-  The guard records a refusal for the call, so a refusal stays a
-  `ProducerProtocolException` even if caller code wraps or flattens the
-  exception. A genuine connection failure stays `DROPPED_UNAVAILABLE`.
+- It builds a fresh client and takes only connect/read/write/call timeouts,
+  retry-on-connection-failure and the dispatcher from the `OkHttpClient` it is
+  given. DNS, socket factory, TLS trust and hostname verification,
+  authenticators and cache are OkHttp's defaults; redirects are off; proxies
+  are off (`Proxy.NO_PROXY`, which also overrides the system selector).
+- A client carrying application or network interceptors is refused at
+  construction (`IllegalArgumentException`). Since OkHttp 5.4 an interceptor
+  can swap DNS, proxy, socket factory, authenticator or TLS for one call
+  without changing the URL.
+- Stop and cancel checks go through `ProducerCallGate`, which the client runs
+  around each call, outside the chain: `beforeCall()` throwing an
+  `IOException` sends nothing, `afterCall()` throwing closes the response;
+  both are classified like a connection failure. To cancel calls in flight,
+  pass a client whose dispatcher you control and call `cancelAll()`.
+- An origin guard is the last application interceptor (scheme, host, port,
+  and the call's transport must still be the pinned client's) and the last
+  network interceptor (origin of the request on the wire). A refusal is
+  recorded against the exact OkHttp `Call` and checked whether the call threw
+  or returned, so it stays a `ProducerProtocolException` and the frame is
+  recorded as dropped. A genuine connection failure stays
+  `DROPPED_UNAVAILABLE`.
+- A 3xx from any endpoint is a `ProducerProtocolException`.
 
-`GatewayRedirectTest` proves that no request reaches another host or a proxy
-for redirects, proxies (explicit, selector, system), an injected DNS resolver
-or socket factory, an authenticator follow-up, and requests rewritten to
-another host, an unreachable port or another scheme; and that wrapped
-refusals and genuine outages stay classified apart.
+Migrating a caller that added a stop interceptor (for example ModelRig's
+vendored `VisionRigStopGate.client()`): pass the base client with your
+dispatcher as `client`, and move the before/after checks into a
+`ProducerCallGate` passed as `callGate`.
+
+`GatewayRedirectTest` covers redirects, proxies (explicit, selector, system),
+injected DNS and socket factory, authenticator follow-ups, every per-call
+transport override OkHttp offers, rewrites (other host, closed port, scheme
+before connecting and on the wire), wrapped, nested, cancelled, concurrent
+and fabricated-response refusals, genuine outages and dispatcher
+cancellation, and the call gate.
 
 Implemented on top of this core:
 - Android CameraX binding in `clients/kaliv-android-producer`;

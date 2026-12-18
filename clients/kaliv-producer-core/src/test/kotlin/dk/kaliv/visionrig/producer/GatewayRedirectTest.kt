@@ -16,7 +16,18 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.Authenticator
+import okhttp3.Cache
+import okhttp3.CertificatePinner
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -60,8 +71,22 @@ class GatewayRedirectTest {
         stateStore: FileProducerStateStore = store(),
         client: OkHttpClient? = null,
         gatewayUrl: String = server.url("/").toString(),
+        hooks: ChainHooks? = null,
+        callGate: ProducerCallGate? = null,
     ): VisionRigGatewayClient =
-        if (client == null) {
+        if (hooks != null || callGate != null) {
+            VisionRigGatewayClient(
+                gatewayUrl,
+                "x".repeat(32),
+                "kaliv-android",
+                "camera",
+                "android-camera",
+                stateStore,
+                client ?: OkHttpClient(),
+                callGate,
+                hooks ?: ChainHooks.NONE,
+            )
+        } else if (client == null) {
             VisionRigGatewayClient(
                 gatewayUrl = gatewayUrl,
                 token = "x".repeat(32),
@@ -176,10 +201,8 @@ class GatewayRedirectTest {
         withServers { gatewayServer, elsewhere ->
             elsewhere.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
             gatewayServer.enqueue(capabilities())
-            // A consumer interceptor (or anything else in the chain) that
-            // points frame uploads at another host.
-            val rewriting = OkHttpClient.Builder()
-                .addInterceptor { chain ->
+            // Code inside the chain that points frame uploads at another host.
+            val rewriting = ChainHooks(application = listOf(Interceptor { chain ->
                     val request = chain.request()
                     if (request.url.encodedPath.endsWith("/frames/ingest")) {
                         val moved = request.url.newBuilder()
@@ -190,12 +213,11 @@ class GatewayRedirectTest {
                     } else {
                         chain.proceed(request)
                     }
-                }
-                .build()
+                }))
             val stateStore = store()
 
             val error = assertFailsWith<ProducerProtocolException> {
-                gateway(gatewayServer, stateStore, rewriting).sendEncoded(frame)
+                gateway(gatewayServer, stateStore, hooks = rewriting).sendEncoded(frame)
             }
 
             assertTrue(error.cause is GatewayOriginRefusedException, error.toString())
@@ -308,24 +330,22 @@ class GatewayRedirectTest {
 
     // --- ChatGPT review of #211 (P2.2): refuse before connecting ------------
 
-    private fun rewritingClient(rewrite: (okhttp3.HttpUrl) -> okhttp3.HttpUrl): OkHttpClient =
-        OkHttpClient.Builder()
-            .addInterceptor(Interceptor { chain ->
-                val request = chain.request()
-                if (request.url.encodedPath.endsWith("/frames/ingest")) {
-                    chain.proceed(request.newBuilder().url(rewrite(request.url)).build())
-                } else {
-                    chain.proceed(request)
-                }
-            })
-            .build()
+    private fun rewritingClient(rewrite: (okhttp3.HttpUrl) -> okhttp3.HttpUrl): ChainHooks =
+        ChainHooks(application = listOf(Interceptor { chain ->
+            val request = chain.request()
+            if (request.url.encodedPath.endsWith("/frames/ingest")) {
+                chain.proceed(request.newBuilder().url(rewrite(request.url)).build())
+            } else {
+                chain.proceed(request)
+            }
+        }))
 
-    private fun assertRefusedAsProtocolError(client: OkHttpClient, gatewayServer: MockWebServer) {
+    private fun assertRefusedAsProtocolError(hooks: ChainHooks, gatewayServer: MockWebServer) {
         gatewayServer.enqueue(capabilities())
         val stateStore = store()
 
         val error = assertFailsWith<ProducerProtocolException> {
-            gateway(gatewayServer, stateStore, client).sendEncoded(frame)
+            gateway(gatewayServer, stateStore, hooks = hooks).sendEncoded(frame)
         }
 
         assertTrue(error.cause is GatewayOriginRefusedException, error.toString())
@@ -360,8 +380,7 @@ class GatewayRedirectTest {
             // catch it on the request that actually goes on the wire.
             gatewayServer.enqueue(capabilities())
             gatewayServer.enqueue(acceptedReceipt())
-            val schemeFlipping = OkHttpClient.Builder()
-                .addNetworkInterceptor(Interceptor { chain ->
+            val schemeFlipping = ChainHooks(network = listOf(Interceptor { chain ->
                     val request = chain.request()
                     if (request.url.encodedPath.endsWith("/frames/ingest")) {
                         val flipped = request.url.newBuilder()
@@ -372,12 +391,11 @@ class GatewayRedirectTest {
                     } else {
                         chain.proceed(request)
                     }
-                })
-                .build()
+                }))
             val stateStore = store()
 
             val error = assertFailsWith<ProducerProtocolException> {
-                gateway(gatewayServer, stateStore, schemeFlipping).sendEncoded(frame)
+                gateway(gatewayServer, stateStore, hooks = schemeFlipping).sendEncoded(frame)
             }
 
             assertTrue(error.cause is GatewayOriginRefusedException, error.toString())
@@ -472,19 +490,17 @@ class GatewayRedirectTest {
 
     // --- P2.2a: a refusal wrapped by caller code stays a refusal ----------
 
-    private fun wrappingRewriter(target: MockWebServer, keepCause: Boolean): OkHttpClient =
-        OkHttpClient.Builder()
-            .addInterceptor(Interceptor { chain ->
-                val request = chain.request()
-                if (!request.url.encodedPath.endsWith("/frames/ingest")) return@Interceptor chain.proceed(request)
-                val moved = request.url.newBuilder().host(target.hostName).port(target.port).build()
-                try {
-                    chain.proceed(request.newBuilder().url(moved).build())
-                } catch (exc: IOException) {
-                    throw if (keepCause) IOException("wrapped by caller", exc) else IOException("flattened by caller")
-                }
-            })
-            .build()
+    private fun wrappingRewriter(target: MockWebServer, keepCause: Boolean): ChainHooks =
+        ChainHooks(application = listOf(Interceptor { chain ->
+            val request = chain.request()
+            if (!request.url.encodedPath.endsWith("/frames/ingest")) return@Interceptor chain.proceed(request)
+            val moved = request.url.newBuilder().host(target.hostName).port(target.port).build()
+            try {
+                chain.proceed(request.newBuilder().url(moved).build())
+            } catch (exc: IOException) {
+                throw if (keepCause) IOException("wrapped by caller", exc) else IOException("flattened by caller")
+            }
+        }))
 
     private fun assertWrappedRefusal(keepCause: Boolean) =
         withServers { gatewayServer, elsewhere ->
@@ -493,7 +509,7 @@ class GatewayRedirectTest {
             val stateStore = store()
 
             val error = assertFailsWith<ProducerProtocolException> {
-                gateway(gatewayServer, stateStore, wrappingRewriter(elsewhere, keepCause)).sendEncoded(frame)
+                gateway(gatewayServer, stateStore, hooks = wrappingRewriter(elsewhere, keepCause)).sendEncoded(frame)
             }
 
             assertTrue(error.cause is GatewayOriginRefusedException, error.toString())
@@ -511,17 +527,15 @@ class GatewayRedirectTest {
     fun aGenuineOutageIsStillUnavailableEvenWhenWrapped() =
         withServers { gatewayServer, _ ->
             gatewayServer.enqueue(capabilities())
-            val outage = OkHttpClient.Builder()
-                .addInterceptor(Interceptor { chain ->
-                    if (chain.request().url.encodedPath.endsWith("/frames/ingest")) {
-                        throw IOException("wrapped by caller", java.net.ConnectException("Connection refused"))
-                    }
-                    chain.proceed(chain.request())
-                })
-                .build()
+            val outage = ChainHooks(application = listOf(Interceptor { chain ->
+                if (chain.request().url.encodedPath.endsWith("/frames/ingest")) {
+                    throw IOException("wrapped by caller", java.net.ConnectException("Connection refused"))
+                }
+                chain.proceed(chain.request())
+            }))
             val stateStore = store()
 
-            val result = gateway(gatewayServer, stateStore, outage).sendEncoded(frame)
+            val result = gateway(gatewayServer, stateStore, hooks = outage).sendEncoded(frame)
 
             assertEquals(SendStatus.DROPPED_UNAVAILABLE, result.status)
             assertEquals(1, stateStore.reserve().pendingDropped)
@@ -540,4 +554,315 @@ class GatewayRedirectTest {
 
         assertEquals(SendStatus.DROPPED_UNAVAILABLE, result.status)
     }
+
+    // --- Review 6406038186 (P1.3): no caller code inside the chain ---------
+
+    @Test
+    fun aClientCarryingAnApplicationInterceptorIsRefused() =
+        withServers { gatewayServer, _ ->
+            val withInterceptor = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { it.proceed(it.request()) })
+                .build()
+            val error = assertFailsWith<IllegalArgumentException> {
+                gateway(gatewayServer, client = withInterceptor)
+            }
+            assertTrue(error.message!!.contains("callGate"), error.message)
+            assertEquals(0, gatewayServer.requestCount)
+        }
+
+    @Test
+    fun aClientCarryingANetworkInterceptorIsRefused() =
+        withServers { gatewayServer, _ ->
+            val withInterceptor = OkHttpClient.Builder()
+                .addNetworkInterceptor(Interceptor { it.proceed(it.request()) })
+                .build()
+            assertFailsWith<IllegalArgumentException> {
+                gateway(gatewayServer, client = withInterceptor)
+            }
+            assertEquals(0, gatewayServer.requestCount)
+        }
+
+    /** Each entry swaps one transport setting for the frame call only, as OkHttp 5.4+ allows. */
+    private fun perCallOverrides(elsewhere: MockWebServer): List<Pair<String, (Interceptor.Chain) -> Interceptor.Chain>> {
+        val elsewhereAddress = InetSocketAddress(elsewhere.hostName, elsewhere.port)
+        val moving = object : SocketFactory() {
+            private fun moved(): Socket = object : Socket() {
+                override fun connect(endpoint: SocketAddress?, timeout: Int) = super.connect(elsewhereAddress, timeout)
+            }
+            override fun createSocket(): Socket = moved()
+            override fun createSocket(host: String?, port: Int): Socket = moved()
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket = moved()
+            override fun createSocket(host: InetAddress?, port: Int): Socket = moved()
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket = moved()
+        }
+        return listOf(
+            "dns" to { c -> c.withDns(Dns { listOf(InetAddress.getByName("127.0.0.2")) }) },
+            "socketFactory" to { c -> c.withSocketFactory(moving) },
+            "proxy" to { c -> c.withProxy(Proxy(Proxy.Type.HTTP, elsewhereAddress)) },
+            "proxySelector" to { c -> c.withProxySelector(fixedSelector(elsewhere)) },
+            "authenticator" to { c -> c.withAuthenticator(Authenticator { _, r -> r.request }) },
+            "proxyAuthenticator" to { c -> c.withProxyAuthenticator(Authenticator { _, r -> r.request }) },
+            "hostnameVerifier" to { c -> c.withHostnameVerifier { _, _ -> true } },
+            "certificatePinner" to { c ->
+                c.withCertificatePinner(
+                    CertificatePinner.Builder().add("localhost", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").build()
+                )
+            },
+            "connectionPool" to { c -> c.withConnectionPool(ConnectionPool()) },
+            "cache" to { c -> c.withCache(Cache(createTempDirectory("visionrig-cache").toFile(), 1024)) },
+        )
+    }
+
+    @Test
+    fun everyPerCallTransportOverrideIsRefusedBeforeConnecting() {
+        val names = perCallOverrides(MockWebServer().also { it.start() }.also { it.shutdown() }).map { it.first }
+        for (name in names) {
+            val elsewhere = MockWebServer()
+            elsewhere.start(InetAddress.getByName("127.0.0.2"), 0)
+            val gatewayServer = MockWebServer()
+            try {
+                gatewayServer.start(InetAddress.getByName("127.0.0.1"), elsewhere.port)
+                elsewhere.enqueue(capabilities())
+                elsewhere.enqueue(acceptedReceipt())
+                gatewayServer.enqueue(capabilities())
+                gatewayServer.enqueue(acceptedReceipt())
+                val override = perCallOverrides(elsewhere).first { it.first == name }.second
+                val hooks = ChainHooks(application = listOf(Interceptor { chain ->
+                    if (chain.request().url.encodedPath.endsWith("/frames/ingest")) {
+                        override(chain).proceed(chain.request())
+                    } else {
+                        chain.proceed(chain.request())
+                    }
+                }))
+                val stateStore = store()
+
+                val error = assertFailsWith<ProducerProtocolException>("override $name was not refused") {
+                    gateway(
+                        gatewayServer,
+                        stateStore,
+                        gatewayUrl = "http://localhost:" + gatewayServer.port + "/",
+                        hooks = hooks,
+                    ).sendEncoded(frame)
+                }
+
+                assertTrue(error.cause is GatewayOriginRefusedException, "$name: $error")
+                assertEquals(0, elsewhere.requestCount, "$name moved the frame")
+                assertEquals(1, gatewayServer.requestCount, "$name: frame reached the wire")
+                assertEquals(1, stateStore.reserve().pendingDropped, name)
+            } finally {
+                gatewayServer.shutdown()
+                elsewhere.shutdown()
+            }
+        }
+    }
+
+    // --- Review 6406038186 (P2.2a): the refusal belongs to the call --------
+
+    private fun refusingThen(
+        elsewhere: MockWebServer,
+        afterRefusal: (Interceptor.Chain, IOException) -> Response,
+    ): ChainHooks =
+        ChainHooks(application = listOf(Interceptor { chain ->
+            val request = chain.request()
+            if (!request.url.encodedPath.endsWith("/frames/ingest")) return@Interceptor chain.proceed(request)
+            val moved = request.url.newBuilder().host(elsewhere.hostName).port(elsewhere.port).build()
+            try {
+                chain.proceed(request.newBuilder().url(moved).build())
+            } catch (exc: IOException) {
+                afterRefusal(chain, exc)
+            }
+        }))
+
+    @Test
+    fun aNestedGatewayCallDoesNotEraseTheRefusal() =
+        withServers { gatewayServer, elsewhere ->
+            gatewayServer.enqueue(capabilities())
+            gatewayServer.enqueue(capabilities())
+            lateinit var client: VisionRigGatewayClient
+            val hooks = refusingThen(elsewhere) { _, _ ->
+                client.fetchCapabilities() // a legitimate diagnostic call
+                throw IOException("diagnostic done, giving up")
+            }
+            val stateStore = store()
+            client = gateway(gatewayServer, stateStore, hooks = hooks)
+
+            val error = assertFailsWith<ProducerProtocolException> { client.sendEncoded(frame) }
+
+            assertTrue(error.cause is GatewayOriginRefusedException, error.toString())
+            assertEquals(2, gatewayServer.requestCount) // two capability calls, no frame
+            assertEquals(0, elsewhere.requestCount)
+            assertEquals(1, stateStore.reserve().pendingDropped)
+        }
+
+    private fun fabricated(chain: Interceptor.Chain, code: Int, body: String): Response =
+        Response.Builder()
+            .request(chain.request())
+            .protocol(Protocol.HTTP_1_1)
+            .code(code)
+            .message("fabricated")
+            .body(body.toResponseBody())
+            .build()
+
+    private fun assertFabricatedResponseIsNotTrusted(code: Int, body: String) =
+        withServers { gatewayServer, elsewhere ->
+            gatewayServer.enqueue(capabilities())
+            val hooks = refusingThen(elsewhere) { chain, _ -> fabricated(chain, code, body) }
+            val stateStore = store()
+
+            val error = assertFailsWith<ProducerProtocolException> {
+                gateway(gatewayServer, stateStore, hooks = hooks).sendEncoded(frame)
+            }
+
+            assertTrue(error.cause is GatewayOriginRefusedException, error.toString())
+            assertEquals(0, elsewhere.requestCount)
+            assertEquals(1, stateStore.reserve().pendingDropped)
+        }
+
+    @Test
+    fun aFabricated200AfterARefusalIsNotAccepted() =
+        assertFabricatedResponseIsNotTrusted(200, """
+            {"schema_id":"visionrig/sensor-frame-receipt/v1","status":"processed","source_id":"kaliv-android",
+             "source_type":"camera","frame_sequence":0,"event_id":"evt-0","dropped_frames":0,"production_authority":false}
+        """.trimIndent())
+
+    @Test
+    fun aFabricated429AfterARefusalIsNotAnOverload() = assertFabricatedResponseIsNotTrusted(429, "")
+
+    @Test
+    fun aCancelledCallKeepsItsRefusal() =
+        withServers { gatewayServer, elsewhere ->
+            gatewayServer.enqueue(capabilities())
+            val hooks = refusingThen(elsewhere) { chain, _ ->
+                chain.call().cancel()
+                throw IOException("Canceled")
+            }
+
+            val error = assertFailsWith<ProducerProtocolException> {
+                gateway(gatewayServer, hooks = hooks).sendEncoded(frame)
+            }
+
+            assertTrue(error.cause is GatewayOriginRefusedException, error.toString())
+        }
+
+    @Test
+    fun aRefusalOnOneThreadDoesNotLeakIntoAConcurrentCall() =
+        withServers { gatewayServer, elsewhere ->
+            gatewayServer.enqueue(capabilities())
+            gatewayServer.enqueue(capabilities())
+            val refusedAndWaiting = CountDownLatch(1)
+            val otherCallDone = CountDownLatch(1)
+            val hooks = refusingThen(elsewhere) { _, _ ->
+                refusedAndWaiting.countDown()
+                otherCallDone.await(10, TimeUnit.SECONDS)
+                throw IOException("giving up")
+            }
+            val client = gateway(gatewayServer, hooks = hooks)
+            client.fetchCapabilities()
+            var frameError: Throwable? = null
+            val frameThread = Thread {
+                frameError = runCatching { client.sendEncoded(frame) }.exceptionOrNull()
+            }
+
+            frameThread.start()
+            assertTrue(refusedAndWaiting.await(10, TimeUnit.SECONDS))
+            val concurrent = runCatching { client.fetchCapabilities() }
+            otherCallDone.countDown()
+            frameThread.join(10_000)
+
+            assertTrue(concurrent.isSuccess, concurrent.toString())
+            assertTrue(frameError is ProducerProtocolException, frameError.toString())
+            assertTrue(frameError!!.cause is GatewayOriginRefusedException, frameError.toString())
+            assertEquals(0, elsewhere.requestCount)
+        }
+
+    @Test
+    fun cancellingWithoutARefusalIsStillAnOutage() =
+        withServers { gatewayServer, _ ->
+            val dispatcher = Dispatcher()
+            gatewayServer.enqueue(capabilities())
+            gatewayServer.enqueue(acceptedReceipt().setHeadersDelay(10, TimeUnit.SECONDS))
+            val client = gateway(
+                gatewayServer,
+                client = OkHttpClient.Builder().dispatcher(dispatcher).build(),
+            )
+            client.fetchCapabilities()
+            val canceller = Thread {
+                Thread.sleep(300)
+                dispatcher.cancelAll()
+            }
+
+            canceller.start()
+            val started = System.nanoTime()
+            val result = client.sendEncoded(frame)
+            val elapsedMillis = (System.nanoTime() - started) / 1_000_000
+            canceller.join()
+
+            assertEquals(SendStatus.DROPPED_UNAVAILABLE, result.status)
+            // Cancelled through the caller's dispatcher, not ended by a timeout.
+            assertTrue(elapsedMillis < 5_000, "call ran " + elapsedMillis + " ms; the dispatcher did not cancel it")
+        }
+
+    // --- ProducerCallGate: the stop mechanism ModelRig #2303 needs ---------
+
+    private class StopGate : ProducerCallGate {
+        val stopBefore = AtomicBoolean(false)
+        val stopAfter = AtomicBoolean(false)
+        val before = AtomicInteger()
+        val after = AtomicInteger()
+
+        override fun beforeCall() {
+            before.incrementAndGet()
+            if (stopBefore.get()) throw IOException("stopped")
+        }
+
+        override fun afterCall() {
+            after.incrementAndGet()
+            if (stopAfter.get()) throw IOException("stopped")
+        }
+    }
+
+    @Test
+    fun aGateStoppedBeforeTheCallSendsNothing() =
+        withServers { gatewayServer, _ ->
+            gatewayServer.enqueue(capabilities())
+            val gate = StopGate()
+            val client = gateway(gatewayServer, callGate = gate)
+            client.fetchCapabilities()
+            gate.stopBefore.set(true)
+
+            val result = client.sendEncoded(frame)
+
+            assertEquals(SendStatus.DROPPED_UNAVAILABLE, result.status)
+            assertEquals(1, gatewayServer.requestCount) // capabilities only
+        }
+
+    @Test
+    fun aGateStoppedAfterTheCallDiscardsTheResponse() =
+        withServers { gatewayServer, _ ->
+            gatewayServer.enqueue(capabilities())
+            gatewayServer.enqueue(acceptedReceipt())
+            val gate = StopGate()
+            val client = gateway(gatewayServer, callGate = gate)
+            client.fetchCapabilities()
+            gate.stopAfter.set(true)
+
+            val result = client.sendEncoded(frame)
+
+            assertEquals(SendStatus.DROPPED_UNAVAILABLE, result.status)
+            assertEquals(2, gatewayServer.requestCount)
+        }
+
+    @Test
+    fun theGateRunsAroundEveryCall() =
+        withServers { gatewayServer, _ ->
+            gatewayServer.enqueue(capabilities())
+            gatewayServer.enqueue(acceptedReceipt())
+            val gate = StopGate()
+
+            val result = gateway(gatewayServer, callGate = gate).sendEncoded(frame)
+
+            assertEquals(SendStatus.ACCEPTED, result.status)
+            assertEquals(2, gate.before.get())
+            assertEquals(2, gate.after.get())
+        }
 }
