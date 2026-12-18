@@ -10,23 +10,30 @@ Implemented in this slice:
 - hardware-agnostic encoded-frame capture interface reusable by Android camera and Quest passthrough adapters;
 - Kotlin/JVM CI tests.
 
-## Redirects and origin pinning (issue #181)
+## Redirects, proxies and origin pinning (issue #181)
 
-A frame is a camera image, so it must only ever reach the configured gateway.
-`VisionRigGatewayClient` therefore pins every client it is given, the default
-included:
+A frame is a camera image sent with the gateway's bearer token, so it must
+only ever reach the configured gateway. `VisionRigGatewayClient` therefore pins
+every client it is given, the default included:
 
 - redirects are switched off (`followRedirects(false)`,
   `followSslRedirects(false)`), also on a client the caller injects;
+- proxies are switched off (`Proxy.NO_PROXY`), which also overrides any proxy
+  selector, including the system one. Over plain HTTP a proxy would otherwise
+  receive the frame and the token while the URL still names the gateway;
 - a 3xx answer from any endpoint is a `ProducerProtocolException`, and a frame
   that met one is recorded as dropped;
-- a network interceptor refuses any request whose scheme, host or port differs
-  from the gateway URL's before it is sent (`GatewayOriginRefusedException`,
-  surfaced as `ProducerProtocolException`, not as a transient outage).
+- the origin (scheme, host, port) is checked as the last application
+  interceptor, after any caller interceptor and before a connection is
+  opened, and again as a network interceptor on the request that goes on the
+  wire. A refusal is a `GatewayOriginRefusedException`, surfaced as
+  `ProducerProtocolException`, never as a transient outage.
 
-`GatewayRedirectTest` proves zero requests reach another host for 302/307/308
-on frames, capabilities and heartbeats, for an injected redirect-following
-client, and for a request rewritten to another host.
+`GatewayRedirectTest` proves that no request reaches another host or a proxy:
+302/307/308 on frames, capabilities and heartbeats; an injected
+redirect-following client; an explicit proxy, a proxy selector and the system
+proxy selector; and a request rewritten to another host, to an unreachable
+port, or to another scheme (before connecting and on the wire).
 
 Implemented on top of this core:
 - Android CameraX binding in `clients/kaliv-android-producer`;

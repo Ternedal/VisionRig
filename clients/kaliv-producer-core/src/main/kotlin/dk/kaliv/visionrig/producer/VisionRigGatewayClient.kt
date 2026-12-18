@@ -1,6 +1,7 @@
 package dk.kaliv.visionrig.producer
 
 import java.io.IOException
+import java.net.Proxy
 import java.time.Instant
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -375,20 +376,29 @@ class VisionRigGatewayClient(
     companion object {
         /**
          * The client every gateway call goes through, whether the caller passed
-         * one or not (VisionRig #181).
+         * one or not (VisionRig #181, review of #211).
          *
-         * A frame or SensorPacket is a camera image. OkHttp follows redirects by
-         * default and keeps method and body on 307/308, so a wrong or hostile
-         * gateway address could make the producer resend a frame to another
-         * host. Redirects are therefore switched off on the caller's client too
-         * (a caller cannot switch them back on), a 3xx is a protocol error, and
-         * a network interceptor refuses any request whose scheme, host or port
-         * is not the configured gateway's, before a byte is written.
+         * A frame or SensorPacket is a camera image, sent with the gateway's
+         * bearer token. It must reach the configured gateway and nothing else:
+         *
+         * - Redirects are switched off on the caller's client too. OkHttp keeps
+         *   method and body on 307/308, and a caller cannot switch them back on.
+         * - Proxies are switched off ([Proxy.NO_PROXY], which wins over any
+         *   proxy selector, the system one included). Over plain HTTP a proxy
+         *   would receive the frame and the token while the URL still names
+         *   the gateway, so a URL check alone cannot catch it.
+         * - The origin is checked twice: as the last application interceptor,
+         *   after any caller interceptor and before a connection is opened, so
+         *   a rewrite to an unreachable host is refused rather than reported as
+         *   an outage; and again as a network interceptor on the request that
+         *   actually goes on the wire.
          */
         internal fun pinnedToGateway(client: OkHttpClient, gateway: HttpUrl): OkHttpClient =
             client.newBuilder()
                 .followRedirects(false)
                 .followSslRedirects(false)
+                .proxy(Proxy.NO_PROXY)
+                .addInterceptor(GatewayOriginGuard(gateway))
                 .addNetworkInterceptor(GatewayOriginGuard(gateway))
                 .build()
     }

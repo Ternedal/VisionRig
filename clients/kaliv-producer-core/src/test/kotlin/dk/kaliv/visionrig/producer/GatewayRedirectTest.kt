@@ -1,11 +1,19 @@
 package dk.kaliv.visionrig.producer
 
 import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.ServerSocket
+import java.net.SocketAddress
+import java.net.URI
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -219,5 +227,155 @@ class GatewayRedirectTest {
             assertEquals("/api/v1/producer-capabilities", recorded.path)
             val upload = gatewayServer.takeRequest()
             assertEquals("Bearer " + "x".repeat(32), upload.getHeader("Authorization"))
+        }
+
+    // --- ChatGPT review of #211 (P1.1): the route, not only the URL --------
+
+    private fun acceptedReceipt(): MockResponse =
+        MockResponse().setResponseCode(200).setBody(
+            """
+            {
+              "schema_id":"visionrig/sensor-frame-receipt/v1",
+              "status":"processed",
+              "source_id":"kaliv-android",
+              "source_type":"camera",
+              "frame_sequence":0,
+              "event_id":"evt-0",
+              "dropped_frames":0,
+              "production_authority":false
+            }
+            """.trimIndent()
+        )
+
+    private fun assertDirectToGatewayDespiteProxy(client: OkHttpClient?, proxy: MockWebServer, gatewayServer: MockWebServer) {
+        // If anything were routed through the proxy, it would answer and the
+        // capability parse would fail; both counters must show a direct route.
+        proxy.enqueue(capabilities())
+        proxy.enqueue(acceptedReceipt())
+        gatewayServer.enqueue(capabilities())
+        gatewayServer.enqueue(acceptedReceipt())
+
+        val result = gateway(gatewayServer, client = client).sendEncoded(frame)
+
+        assertEquals(SendStatus.ACCEPTED, result.status)
+        assertEquals(0, proxy.requestCount, "frame or token went through a proxy")
+        assertEquals(2, gatewayServer.requestCount)
+    }
+
+    @Test
+    fun anExplicitProxyOnAnInjectedClientIsNotUsed() =
+        withServers { gatewayServer, proxy ->
+            val proxied = OkHttpClient.Builder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxy.hostName, proxy.port)))
+                .build()
+            assertDirectToGatewayDespiteProxy(proxied, proxy, gatewayServer)
+        }
+
+    @Test
+    fun aProxySelectorOnAnInjectedClientIsNotUsed() =
+        withServers { gatewayServer, proxy ->
+            val selected = OkHttpClient.Builder()
+                .proxySelector(fixedSelector(proxy))
+                .build()
+            assertDirectToGatewayDespiteProxy(selected, proxy, gatewayServer)
+        }
+
+    @Test
+    fun theSystemProxySelectorIsNotUsedByTheDefaultClient() =
+        withServers { gatewayServer, proxy ->
+            val previous = ProxySelector.getDefault()
+            ProxySelector.setDefault(fixedSelector(proxy))
+            try {
+                assertDirectToGatewayDespiteProxy(null, proxy, gatewayServer)
+            } finally {
+                ProxySelector.setDefault(previous)
+            }
+        }
+
+    private fun fixedSelector(proxy: MockWebServer): ProxySelector =
+        object : ProxySelector() {
+            override fun select(uri: URI?): List<Proxy> =
+                listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxy.hostName, proxy.port)))
+
+            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+        }
+
+    // --- ChatGPT review of #211 (P2.2): refuse before connecting ------------
+
+    private fun rewritingClient(rewrite: (okhttp3.HttpUrl) -> okhttp3.HttpUrl): OkHttpClient =
+        OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val request = chain.request()
+                if (request.url.encodedPath.endsWith("/frames/ingest")) {
+                    chain.proceed(request.newBuilder().url(rewrite(request.url)).build())
+                } else {
+                    chain.proceed(request)
+                }
+            })
+            .build()
+
+    private fun assertRefusedAsProtocolError(client: OkHttpClient, gatewayServer: MockWebServer) {
+        gatewayServer.enqueue(capabilities())
+        val stateStore = store()
+
+        val error = assertFailsWith<ProducerProtocolException> {
+            gateway(gatewayServer, stateStore, client).sendEncoded(frame)
+        }
+
+        assertTrue(error.cause is GatewayOriginRefusedException, error.toString())
+        assertEquals(1, stateStore.reserve().pendingDropped)
+        assertEquals(1, gatewayServer.requestCount) // capabilities only
+    }
+
+    @Test
+    fun aRewriteToAnUnreachableHostIsAProtocolErrorNotAnOutage() =
+        withServers { gatewayServer, _ ->
+            val closedPort = ServerSocket(0).use { it.localPort }
+            val rewriting = rewritingClient { it.newBuilder().port(closedPort).build() }
+            assertRefusedAsProtocolError(rewriting, gatewayServer)
+        }
+
+    @Test
+    fun aSchemeRewriteIsRefusedBeforeConnecting() =
+        withServers { gatewayServer, _ ->
+            // MockWebServer speaks plain HTTP, so the downgrade direction cannot
+            // be served here; flipping the scheme exercises the same check.
+            val rewriting = rewritingClient { url ->
+                url.newBuilder().scheme(if (url.isHttps) "http" else "https").build()
+            }
+            assertRefusedAsProtocolError(rewriting, gatewayServer)
+        }
+
+    @Test
+    fun aCallerNetworkInterceptorThatChangesTheSchemeIsRefusedOnTheWire() =
+        withServers { gatewayServer, _ ->
+            // OkHttp only requires network interceptors to keep host and port,
+            // so a scheme change passes its own check. The last-hop guard must
+            // catch it on the request that actually goes on the wire.
+            gatewayServer.enqueue(capabilities())
+            gatewayServer.enqueue(acceptedReceipt())
+            val schemeFlipping = OkHttpClient.Builder()
+                .addNetworkInterceptor(Interceptor { chain ->
+                    val request = chain.request()
+                    if (request.url.encodedPath.endsWith("/frames/ingest")) {
+                        val flipped = request.url.newBuilder()
+                            .scheme(if (request.url.isHttps) "http" else "https")
+                            .port(request.url.port)
+                            .build()
+                        chain.proceed(request.newBuilder().url(flipped).build())
+                    } else {
+                        chain.proceed(request)
+                    }
+                })
+                .build()
+            val stateStore = store()
+
+            val error = assertFailsWith<ProducerProtocolException> {
+                gateway(gatewayServer, stateStore, schemeFlipping).sendEncoded(frame)
+            }
+
+            assertTrue(error.cause is GatewayOriginRefusedException, error.toString())
+            assertEquals(1, gatewayServer.requestCount) // capabilities only
+            assertEquals(1, stateStore.reserve().pendingDropped)
         }
 }
