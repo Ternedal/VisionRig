@@ -25,11 +25,16 @@ owns its OkHttp transport and runs no caller code inside OkHttp's chain:
   construction (`IllegalArgumentException`). Since OkHttp 5.4 an interceptor
   can swap DNS, proxy, socket factory, authenticator or TLS for one call
   without changing the URL.
-- Stop and cancel checks go through `ProducerCallGate`, which the client runs
-  around each call, outside the chain: `beforeCall()` throwing an
-  `IOException` sends nothing, `afterCall()` throwing closes the response;
-  both are classified like a connection failure. To cancel calls in flight,
-  pass a client whose dispatcher you control and call `cancelAll()`.
+- Stop and cancel checks go through `ProducerCallGate`. Neither method gets
+  the request or the chain, so they can stop a call but not redirect it.
+  `beforeCall()` runs after OkHttp has registered the call with the client's
+  dispatcher, so a stop followed by `cancelAll()` cannot miss a call that
+  already passed the gate. `beforeCall()` throwing an `IOException` sends
+  nothing; `afterCall()` throwing closes the response; both are classified
+  like a connection failure. To cancel calls in flight, pass a client whose
+  dispatcher you control and call `cancelAll()`.
+- When a response is rejected (refusal or stop), a failing `close()` is added
+  as suppressed to the primary exception and never replaces it.
 - An origin guard is the last application interceptor (scheme, host, port,
   and the call's transport must still be the pinned client's) and the last
   network interceptor (origin of the request on the wire). A refusal is

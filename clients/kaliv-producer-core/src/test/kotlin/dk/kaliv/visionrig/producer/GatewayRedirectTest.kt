@@ -27,7 +27,11 @@ import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.Protocol
 import okhttp3.Response
+import okhttp3.MediaType
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.BufferedSource
+import okio.Buffer
 import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -75,7 +79,7 @@ class GatewayRedirectTest {
         callGate: ProducerCallGate? = null,
     ): VisionRigGatewayClient =
         if (hooks != null || callGate != null) {
-            VisionRigGatewayClient(
+            VisionRigGatewayClient.withChainHooksForTest(
                 gatewayUrl,
                 "x".repeat(32),
                 "kaliv-android",
@@ -864,5 +868,95 @@ class GatewayRedirectTest {
             assertEquals(SendStatus.ACCEPTED, result.status)
             assertEquals(2, gate.before.get())
             assertEquals(2, gate.after.get())
+        }
+
+    // --- Review 6406404215 (P1.5): stop between the gate check and dispatcher registration
+
+    @Test
+    fun aStopRightAfterTheGatePassesSendsNoFrame() =
+        withServers { gatewayServer, _ ->
+            val dispatcher = Dispatcher()
+            gatewayServer.enqueue(capabilities())
+            gatewayServer.enqueue(acceptedReceipt())
+            val armed = AtomicBoolean(false)
+            // Deterministic stand-in for ModelRig's ON_STOP landing exactly after
+            // the gate said yes: the gate passes, then stop + cancelAll() happen
+            // before control returns to the client.
+            val racingGate = object : ProducerCallGate {
+                override fun beforeCall() {
+                    if (armed.get()) dispatcher.cancelAll()
+                }
+                override fun afterCall() = Unit
+            }
+            val client = gateway(
+                gatewayServer,
+                client = OkHttpClient.Builder().dispatcher(dispatcher).build(),
+                callGate = racingGate,
+            )
+            client.fetchCapabilities()
+            armed.set(true)
+
+            val result = client.sendEncoded(frame)
+
+            assertEquals(SendStatus.DROPPED_UNAVAILABLE, result.status)
+            assertEquals(1, gatewayServer.requestCount, "a frame reached the gateway after stop")
+        }
+
+    // --- Review 6406404215 (P2.2a): cleanup that throws must not replace the refusal
+
+    private class ThrowingOnClose(private val content: String) : ResponseBody() {
+        private val buffer = Buffer().writeUtf8(content)
+        override fun contentType(): MediaType? = null
+        override fun contentLength(): Long = content.length.toLong()
+        override fun source(): BufferedSource = buffer
+        override fun close() = throw IOException("close failed")
+    }
+
+    @Test
+    fun aRefusalSurvivesAResponseWhoseCloseThrows() =
+        withServers { gatewayServer, elsewhere ->
+            gatewayServer.enqueue(capabilities())
+            val hooks = refusingThen(elsewhere) { chain, _ ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("fabricated")
+                    .body(ThrowingOnClose("{}"))
+                    .build()
+            }
+            val stateStore = store()
+
+            val error = assertFailsWith<ProducerProtocolException> {
+                gateway(gatewayServer, stateStore, hooks = hooks).sendEncoded(frame)
+            }
+
+            val refusal = error.cause
+            assertTrue(refusal is GatewayOriginRefusedException, error.toString())
+            assertTrue(refusal.suppressed.any { it.message == "close failed" }, refusal.suppressed.toList().toString())
+            assertEquals(0, elsewhere.requestCount)
+            assertEquals(1, stateStore.reserve().pendingDropped)
+        }
+
+    @Test
+    fun aGateStopSurvivesAResponseWhoseCloseThrows() =
+        withServers { gatewayServer, _ ->
+            gatewayServer.enqueue(capabilities())
+            val gate = StopGate()
+            gate.stopAfter.set(true)
+            val hooks = ChainHooks(application = listOf(Interceptor { chain ->
+                val real = chain.proceed(chain.request())
+                real.close()
+                real.newBuilder().body(ThrowingOnClose("{}")).build()
+            }))
+
+            val error = assertFailsWith<ProducerProtocolException> {
+                gateway(gatewayServer, hooks = hooks, callGate = gate).fetchCapabilities()
+            }
+
+            // The stop is the primary cause; the failing cleanup rides along.
+            val cause = error.cause!!
+            assertEquals("stopped", cause.message, error.toString())
+            assertTrue(cause.suppressed.any { it.message == "close failed" }, cause.suppressed.toList().toString())
         }
 }
