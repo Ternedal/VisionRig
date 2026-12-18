@@ -1,11 +1,17 @@
 package dk.kaliv.visionrig.producer
 
 import java.io.IOException
+import java.net.Proxy
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Call
 import okhttp3.HttpUrl
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
@@ -18,7 +24,7 @@ class VisionRigGatewayClient(
     private val sourceType: String,
     private val device: String? = null,
     private val stateStore: ProducerStateStore,
-    private val client: OkHttpClient = OkHttpClient(),
+    client: OkHttpClient = OkHttpClient(),
     private val capabilityRefreshSeconds: Double = 30.0,
     private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000L },
     private val utcNow: () -> String = { Instant.now().toString() },
@@ -27,9 +33,16 @@ class VisionRigGatewayClient(
         encodeDefaults = true
         explicitNulls = true
     },
+    private val callGate: ProducerCallGate? = null,
 ) {
     private val baseUrl: HttpUrl
     private val bearerToken: String
+    private val callerClient: OkHttpClient
+    private val originGuard: GatewayOriginGuard
+    private var chainHooks: ChainHooks = ChainHooks.NONE
+    private val client: OkHttpClient by lazy {
+        pinnedToGateway(callerClient, originGuard, callGate, chainHooks)
+    }
 
     private data class CapabilitySnapshot(
         val capabilities: ProducerCapabilities,
@@ -56,6 +69,13 @@ class VisionRigGatewayClient(
         }
         baseUrl = parsed
         bearerToken = token
+        require(client.interceptors.isEmpty() && client.networkInterceptors.isEmpty()) {
+            "VisionRigGatewayClient runs no caller interceptors: since OkHttp 5.4 an " +
+                "interceptor can change DNS, proxy, socket factory or TLS for a call. " +
+                "Use callGate for stop and cancel checks."
+        }
+        originGuard = GatewayOriginGuard(parsed)
+        callerClient = client
         stateStore.recover()
     }
 
@@ -219,7 +239,10 @@ class VisionRigGatewayClient(
             .build()
 
         val response = try {
-            client.newCall(request).execute()
+            callGateway(request)
+        } catch (exc: GatewayOriginRefusedException) {
+            stateStore.markDropped(reservation.sequence)
+            throw ProducerProtocolException(exc.message ?: "gateway origin refused", exc)
         } catch (exc: IOException) {
             val state = stateStore.markDropped(reservation.sequence)
             return SendResult(
@@ -242,6 +265,13 @@ class VisionRigGatewayClient(
                 stateStore.markDropped(reservation.sequence)
                 throw ProducerAuthenticationException(
                     "VisionRig gateway rejected producer credentials"
+                )
+            }
+            if (it.code in 300..399) {
+                stateStore.markDropped(reservation.sequence)
+                throw ProducerProtocolException(
+                    "VisionRig frame endpoint answered with a redirect (HTTP " +
+                        it.code + "); redirects are never followed"
                 )
             }
             if (it.code != 200) {
@@ -327,9 +357,60 @@ class VisionRigGatewayClient(
             throw ProducerProtocolException("invalid VisionRig " + label + " response", exc)
         }
 
+    /**
+     * Runs one gateway call. [callGate]'s beforeCall runs as the first
+     * interceptor, i.e. after OkHttp has registered the call with the
+     * dispatcher, so a stop either is seen by the gate or cancels this call
+     * through cancelAll() (review P1.5); afterCall runs here once a response
+     * exists. Neither receives the chain, so neither can redirect. The origin
+     * guard records a refusal against this exact [Call]; it is checked whether
+     * the call threw or returned, so a refusal stays a refusal whatever code
+     * inside the chain did with it (reviews of #211, P2.2a).
+     */
+    private fun callGateway(request: Request): Response {
+        val call = client.newCall(request)
+        try {
+            val response = try {
+                call.execute()
+            } catch (exc: Exception) {
+                val refused = originGuard.refusalFor(call) ?: throw exc
+                if (refused !== exc) {
+                    refused.addSuppressed(exc)
+                }
+                throw refused
+            }
+            originGuard.refusalFor(call)?.let {
+                response.closeKeeping(it)
+                throw it
+            }
+            try {
+                callGate?.afterCall()
+            } catch (exc: Exception) {
+                response.closeKeeping(exc)
+                throw exc
+            }
+            return response
+        } finally {
+            originGuard.forget(call)
+        }
+    }
+
+    /** Closes a response we are rejecting without letting a failing close replace [primary]. */
+    private fun Response.closeKeeping(primary: Throwable) {
+        try {
+            close()
+        } catch (cleanup: Throwable) {
+            if (cleanup !== primary) {
+                primary.addSuppressed(cleanup)
+            }
+        }
+    }
+
     private fun execute(request: Request) =
         try {
-            client.newCall(request).execute()
+            callGateway(request)
+        } catch (exc: GatewayOriginRefusedException) {
+            throw ProducerProtocolException(exc.message ?: "gateway origin refused", exc)
         } catch (exc: IOException) {
             throw ProducerProtocolException("VisionRig gateway unavailable", exc)
         }
@@ -338,6 +419,12 @@ class VisionRigGatewayClient(
         if (code == 401 || code == 403) {
             throw ProducerAuthenticationException(
                 "VisionRig gateway rejected producer credentials"
+            )
+        }
+        if (code in 300..399) {
+            throw ProducerProtocolException(
+                "VisionRig " + label + " endpoint answered with a redirect (HTTP " +
+                    code + "); redirects are never followed"
             )
         }
         if (code != 200) {
@@ -349,4 +436,183 @@ class VisionRigGatewayClient(
 
     private fun Request.Builder.authorized(): Request.Builder =
         header("Authorization", "Bearer " + bearerToken)
+
+    companion object {
+        /**
+         * The client every gateway call goes through (VisionRig #181, reviews of
+         * #211). A frame is a camera image sent with the gateway's bearer token,
+         * so it must reach the configured gateway and nothing else.
+         *
+         * The transport is built here from a fresh builder. From the caller's
+         * client it takes only what cannot move the destination: timeouts,
+         * retry-on-connection-failure and the dispatcher (so an app can cancel
+         * calls). Everything else is OkHttp's default: system DNS, the default
+         * socket factory, platform TLS trust and hostname verification, no
+         * authenticators, no cache; plus no redirects and [Proxy.NO_PROXY].
+         *
+         * No caller code runs inside the chain: a client carrying interceptors
+         * is refused at construction, because since OkHttp 5.4 an interceptor
+         * can swap DNS, proxy, socket factory, authenticator or TLS for one
+         * call. Stop and cancel checks go through [ProducerCallGate] instead.
+         *
+         * [gate]'s beforeCall is the first application interceptor, after the
+         * call is registered with the dispatcher. [guard] is the last
+         * application interceptor (origin and per-call transport, before a
+         * connection is opened) and the last network interceptor (origin of
+         * the request on the wire). [hooks] exist only so tests can stand in
+         * for hostile code inside the chain.
+         */
+        @JvmSynthetic
+        internal fun pinnedToGateway(
+            caller: OkHttpClient,
+            guard: GatewayOriginGuard,
+            gate: ProducerCallGate? = null,
+            hooks: ChainHooks = ChainHooks.NONE,
+        ): OkHttpClient {
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(caller.connectTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+                .readTimeout(caller.readTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+                .writeTimeout(caller.writeTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+                .callTimeout(caller.callTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(caller.retryOnConnectionFailure)
+                .dispatcher(caller.dispatcher)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .proxy(Proxy.NO_PROXY)
+            if (gate != null) {
+                builder.addInterceptor(CallGateInterceptor(gate))
+            }
+            hooks.application.forEach { builder.addInterceptor(it) }
+            builder.addInterceptor(guard)
+            hooks.network.forEach { builder.addNetworkInterceptor(it) }
+            builder.addNetworkInterceptor(guard)
+            return builder.build().also { guard.pin(it) }
+        }
+
+        /**
+         * Test seam only. [JvmSynthetic] keeps it out of reach of Java source as
+         * well as of Kotlin outside this module (review 6406404215: `internal`
+         * alone compiles to public bytecode).
+         */
+        @JvmSynthetic
+        internal fun withChainHooksForTest(
+            gatewayUrl: String,
+            token: String,
+            sourceId: String,
+            sourceType: String,
+            device: String?,
+            stateStore: ProducerStateStore,
+            client: OkHttpClient,
+            callGate: ProducerCallGate?,
+            hooks: ChainHooks,
+        ): VisionRigGatewayClient =
+            VisionRigGatewayClient(
+                gatewayUrl = gatewayUrl,
+                token = token,
+                sourceId = sourceId,
+                sourceType = sourceType,
+                device = device,
+                stateStore = stateStore,
+                client = client,
+                callGate = callGate,
+            ).also { it.chainHooks = hooks }
+    }
+}
+
+/**
+ * Stop and cancel checks around each gateway call. Neither method receives the
+ * request or the chain, so they can stop a call but cannot change where it
+ * goes. [beforeCall] runs after the call is registered with the client's
+ * dispatcher, so a stop followed by cancelAll() can never miss a call that
+ * already passed the gate. Throw an [IOException] to stop: from [beforeCall]
+ * nothing is sent; from [afterCall] the response is closed. Either is classified like a
+ * connection failure (a frame becomes DROPPED_UNAVAILABLE). To cancel calls in
+ * flight, pass a client whose dispatcher you control and call cancelAll().
+ */
+interface ProducerCallGate {
+    @Throws(IOException::class)
+    fun beforeCall()
+
+    @Throws(IOException::class)
+    fun afterCall()
+}
+
+/** Runs [ProducerCallGate.beforeCall] inside the call, after dispatcher registration. */
+private class CallGateInterceptor(private val gate: ProducerCallGate) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        gate.beforeCall()
+        return chain.proceed(chain.request())
+    }
+}
+
+/** Code placed inside the OkHttp chain. Test seam only; production uses NONE. */
+internal data class ChainHooks(
+    val application: List<Interceptor> = emptyList(),
+    val network: List<Interceptor> = emptyList(),
+) {
+    companion object {
+        val NONE = ChainHooks()
+    }
+}
+
+/** Thrown by [GatewayOriginGuard]; an IOException so OkHttp aborts the call cleanly. */
+class GatewayOriginRefusedException(message: String) : IOException(message)
+
+internal class GatewayOriginGuard(private val gateway: HttpUrl) : Interceptor {
+    @Volatile
+    private var pinned: OkHttpClient? = null
+    private val refusals = ConcurrentHashMap<Call, GatewayOriginRefusedException>()
+
+    fun pin(client: OkHttpClient) {
+        pinned = client
+    }
+
+    fun refusalFor(call: Call): GatewayOriginRefusedException? = refusals[call]
+
+    fun forget(call: Call) {
+        refusals.remove(call)
+    }
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val onWire = chain.connection() != null
+        val reason = originMismatch(chain.request().url)
+            ?: if (onWire) null else transportMismatch(chain)
+        if (reason != null) {
+            val refused = GatewayOriginRefusedException(
+                "VisionRig producer refused a request: " + reason
+            )
+            refusals.putIfAbsent(chain.call(), refused)
+            throw refused
+        }
+        return chain.proceed(chain.request())
+    }
+
+    private fun originMismatch(url: HttpUrl): String? =
+        if (url.scheme != gateway.scheme || url.host != gateway.host || url.port != gateway.port) {
+            "outside the configured gateway origin"
+        } else {
+            null
+        }
+
+    /** The call's transport must still be exactly the pinned client's (OkHttp 5.4+ lets a chain swap it). */
+    private fun transportMismatch(chain: Interceptor.Chain): String? {
+        val p = pinned ?: return "transport not pinned"
+        val pinnedSsl = runCatching { p.sslSocketFactory }.getOrNull()
+        return when {
+            chain.dns !== p.dns -> "per-call DNS override"
+            chain.socketFactory !== p.socketFactory -> "per-call socket factory override"
+            chain.proxy != p.proxy -> "per-call proxy override"
+            chain.proxySelector !== p.proxySelector -> "per-call proxy selector override"
+            chain.authenticator !== p.authenticator -> "per-call authenticator override"
+            chain.proxyAuthenticator !== p.proxyAuthenticator -> "per-call proxy authenticator override"
+            chain.sslSocketFactoryOrNull !== pinnedSsl -> "per-call TLS socket factory override"
+            chain.x509TrustManagerOrNull !== p.x509TrustManager -> "per-call trust manager override"
+            chain.hostnameVerifier !== p.hostnameVerifier -> "per-call hostname verifier override"
+            chain.certificatePinner != p.certificatePinner -> "per-call certificate pinner override"
+            chain.connectionPool !== p.connectionPool -> "per-call connection pool override"
+            chain.cache !== p.cache -> "per-call cache override"
+            chain.followRedirects || chain.followSslRedirects -> "per-call redirect override"
+            else -> null
+        }
+    }
 }
