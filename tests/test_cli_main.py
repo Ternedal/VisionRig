@@ -72,6 +72,24 @@ def test_no_arguments_starts_the_service_as_before(started) -> None:
     assert (run["app"], run["host"], run["port"], run["reload"]) == ("app", "127.0.0.1", 8110, False)
 
 
+def test_the_entry_point_reads_sys_argv(started, monkeypatch, capsys) -> None:
+    """main() as the console script calls it: no argv, the real command line."""
+    monkeypatch.setattr(cli.sys, "argv", ["visionrig", "--help"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    assert "usage: visionrig" in capsys.readouterr().out
+    assert started == []
+
+
+def test_the_entry_point_refuses_unknown_sys_argv(started, monkeypatch) -> None:
+    monkeypatch.setattr(cli.sys, "argv", ["visionrig", "--port", "9000"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert started == []
+
+
 def test_help_lists_exactly_the_variables_the_core_service_reads() -> None:
     read: set[str] = set()
     for name in ("service_config.py", "api.py"):

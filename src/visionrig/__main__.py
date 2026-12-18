@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 
 import uvicorn
@@ -52,7 +53,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> None:
     # Parse first: --help exits 0 and an unknown argument exits 2, both before
     # any configuration is loaded or a port is opened (issue #200).
-    _parser().parse_args(argv)
+    _parser().parse_args(sys.argv[1:] if argv is None else argv)
     config = ServiceConfig.from_env()
     bundle = config.build_bundle()
     modelrig_publisher = config.build_modelrig_publisher()
