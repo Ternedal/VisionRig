@@ -78,6 +78,7 @@ Requires Python 3.11+.
 pip install -e ".[dev]"          # service + tests
 pytest -q
 visionrig                        # core service on 127.0.0.1:8110 (loopback only)
+visionrig --help                 # what it reads from the environment; it takes no options
 ```
 
 On the Kaliv rig, `START_DEV_VISIONRIG.cmd` starts the core with the ModelRig
