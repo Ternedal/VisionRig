@@ -71,8 +71,8 @@ The platform adapters reuse this protocol/state-machine core rather than definin
 ## Build and test
 
 The build has no Gradle wrapper; use a system Gradle. The build uses the Kotlin
-JVM plugin 2.4.21 with `jvmToolchain(17)`. CI runs it with Temurin JDK 17 and
-Gradle 8.10.2 from the repository root:
+JVM plugin 2.5.0 with `jvmToolchain(17)`. CI runs it with Temurin JDK 17 and
+Gradle 8.14.3 (Kotlin 2.5 needs at least 8.14) from the repository root:
 
 ```bash
 gradle -p clients/kaliv-producer-core test --no-daemon

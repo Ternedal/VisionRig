@@ -59,7 +59,7 @@ The module deliberately does not own UI, identity, cognition, memory or action a
 
 ## Build and test
 
-The library uses Android Gradle Plugin 9.5.1 and Kotlin 2.4.21, with
+The library uses Android Gradle Plugin 9.5.3 and Kotlin 2.5.0, with
 `compileSdk = 37`, `minSdk = 26` and Java 17 source/target compatibility. The
 shared core is pulled in as a composite build from `../kaliv-producer-core`.
 There is no Gradle wrapper; CI uses Temurin JDK 17, Gradle 9.6.0 and the Android
