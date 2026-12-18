@@ -10,30 +10,36 @@ Implemented in this slice:
 - hardware-agnostic encoded-frame capture interface reusable by Android camera and Quest passthrough adapters;
 - Kotlin/JVM CI tests.
 
-## Redirects, proxies and origin pinning (issue #181)
+## Transport and origin pinning (issue #181)
 
 A frame is a camera image sent with the gateway's bearer token, so it must
-only ever reach the configured gateway. `VisionRigGatewayClient` therefore pins
-every client it is given, the default included:
+only ever reach the configured gateway. `VisionRigGatewayClient` therefore
+builds its own OkHttp transport instead of cloning the client it is given:
 
-- redirects are switched off (`followRedirects(false)`,
-  `followSslRedirects(false)`), also on a client the caller injects;
-- proxies are switched off (`Proxy.NO_PROXY`), which also overrides any proxy
-  selector, including the system one. Over plain HTTP a proxy would otherwise
-  receive the frame and the token while the URL still names the gateway;
-- a 3xx answer from any endpoint is a `ProducerProtocolException`, and a frame
-  that met one is recorded as dropped;
-- the origin (scheme, host, port) is checked as the last application
-  interceptor, after any caller interceptor and before a connection is
-  opened, and again as a network interceptor on the request that goes on the
-  wire. A refusal is a `GatewayOriginRefusedException`, surfaced as
-  `ProducerProtocolException`, never as a transient outage.
+- From the caller's `OkHttpClient` it takes only settings that cannot move the
+  destination: connect/read/write/call timeouts, retry-on-connection-failure,
+  the dispatcher (so the app can cancel calls) and its interceptors.
+- Everything that decides where bytes go, or makes extra requests, stays
+  OkHttp's default: system DNS, the default socket factory, platform TLS trust
+  and hostname verification, no authenticator, no proxy authenticator, no
+  cache. A custom `dns`, `socketFactory`, `authenticator`, `proxy` or
+  `proxySelector` on the injected client is ignored.
+- Redirects are off and proxies are off (`Proxy.NO_PROXY`, which also
+  overrides the system proxy selector).
+- A 3xx from any endpoint is a `ProducerProtocolException`; a frame that met
+  one is recorded as dropped.
+- Caller interceptors are fenced by an origin guard (scheme, host, port)
+  twice: as the last application interceptor, before a connection is opened,
+  and as the last network interceptor, on the request that goes on the wire.
+  The guard records a refusal for the call, so a refusal stays a
+  `ProducerProtocolException` even if caller code wraps or flattens the
+  exception. A genuine connection failure stays `DROPPED_UNAVAILABLE`.
 
-`GatewayRedirectTest` proves that no request reaches another host or a proxy:
-302/307/308 on frames, capabilities and heartbeats; an injected
-redirect-following client; an explicit proxy, a proxy selector and the system
-proxy selector; and a request rewritten to another host, to an unreachable
-port, or to another scheme (before connecting and on the wire).
+`GatewayRedirectTest` proves that no request reaches another host or a proxy
+for redirects, proxies (explicit, selector, system), an injected DNS resolver
+or socket factory, an authenticator follow-up, and requests rewritten to
+another host, an unreachable port or another scheme; and that wrapped
+refusals and genuine outages stay classified apart.
 
 Implemented on top of this core:
 - Android CameraX binding in `clients/kaliv-android-producer`;

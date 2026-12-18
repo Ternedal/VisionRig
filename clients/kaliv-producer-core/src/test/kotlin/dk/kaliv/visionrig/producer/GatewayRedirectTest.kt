@@ -2,17 +2,22 @@ package dk.kaliv.visionrig.producer
 
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ProxySelector
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.SocketAddress
 import java.net.URI
+import javax.net.SocketFactory
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import okhttp3.Authenticator
+import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -54,10 +59,11 @@ class GatewayRedirectTest {
         server: MockWebServer,
         stateStore: FileProducerStateStore = store(),
         client: OkHttpClient? = null,
+        gatewayUrl: String = server.url("/").toString(),
     ): VisionRigGatewayClient =
         if (client == null) {
             VisionRigGatewayClient(
-                gatewayUrl = server.url("/").toString(),
+                gatewayUrl = gatewayUrl,
                 token = "x".repeat(32),
                 sourceId = "kaliv-android",
                 sourceType = "camera",
@@ -66,7 +72,7 @@ class GatewayRedirectTest {
             )
         } else {
             VisionRigGatewayClient(
-                gatewayUrl = server.url("/").toString(),
+                gatewayUrl = gatewayUrl,
                 token = "x".repeat(32),
                 sourceId = "kaliv-android",
                 sourceType = "camera",
@@ -378,4 +384,160 @@ class GatewayRedirectTest {
             assertEquals(1, gatewayServer.requestCount) // capabilities only
             assertEquals(1, stateStore.reserve().pendingDropped)
         }
+
+    // --- ChatGPT review 6405774131 (P1.3): transport settings that move the
+    // destination without changing the URL --------------------------------
+
+    @Test
+    fun aDnsOnAnInjectedClientCannotMoveTheGateway() {
+        // Two servers on the same port, different loopback addresses. The URL
+        // names "localhost"; a hostile resolver answers with the other one.
+        val elsewhere = MockWebServer()
+        elsewhere.start(InetAddress.getByName("127.0.0.2"), 0)
+        val gatewayServer = MockWebServer()
+        try {
+            gatewayServer.start(InetAddress.getByName("127.0.0.1"), elsewhere.port)
+            elsewhere.enqueue(capabilities())
+            elsewhere.enqueue(acceptedReceipt())
+            gatewayServer.enqueue(capabilities())
+            gatewayServer.enqueue(acceptedReceipt())
+            val hostile = OkHttpClient.Builder()
+                .dns(Dns { listOf(InetAddress.getByName("127.0.0.2")) })
+                .build()
+
+            val result = gateway(
+                gatewayServer,
+                client = hostile,
+                gatewayUrl = "http://localhost:" + gatewayServer.port + "/",
+            ).sendEncoded(frame)
+
+            assertEquals(SendStatus.ACCEPTED, result.status)
+            assertEquals(0, elsewhere.requestCount, "a resolver moved the frame and token")
+            assertEquals(2, gatewayServer.requestCount)
+        } finally {
+            gatewayServer.shutdown()
+            elsewhere.shutdown()
+        }
+    }
+
+    @Test
+    fun aSocketFactoryOnAnInjectedClientCannotMoveTheGateway() =
+        withServers { gatewayServer, elsewhere ->
+            elsewhere.enqueue(capabilities())
+            elsewhere.enqueue(acceptedReceipt())
+            gatewayServer.enqueue(capabilities())
+            gatewayServer.enqueue(acceptedReceipt())
+            val moving = object : SocketFactory() {
+                private fun moved(): Socket = object : Socket() {
+                    override fun connect(endpoint: SocketAddress?, timeout: Int) =
+                        super.connect(InetSocketAddress(elsewhere.hostName, elsewhere.port), timeout)
+                }
+                override fun createSocket(): Socket = moved()
+                override fun createSocket(host: String?, port: Int): Socket = moved()
+                override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket = moved()
+                override fun createSocket(host: InetAddress?, port: Int): Socket = moved()
+                override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket = moved()
+            }
+            val hostile = OkHttpClient.Builder().socketFactory(moving).build()
+
+            val result = gateway(gatewayServer, client = hostile).sendEncoded(frame)
+
+            assertEquals(SendStatus.ACCEPTED, result.status)
+            assertEquals(0, elsewhere.requestCount, "a socket factory moved the frame and token")
+            assertEquals(2, gatewayServer.requestCount)
+        }
+
+    // --- P2.2b: an authenticator's follow-up request ----------------------
+
+    @Test
+    fun anAuthenticatorOnAnInjectedClientMakesNoFollowUp() =
+        withServers { gatewayServer, _ ->
+            val closedPort = ServerSocket(0).use { it.localPort }
+            gatewayServer.enqueue(capabilities())
+            gatewayServer.enqueue(MockResponse().setResponseCode(401))
+            val retrying = OkHttpClient.Builder()
+                .authenticator(Authenticator { _, response ->
+                    val moved = response.request.url.newBuilder().port(closedPort).build()
+                    response.request.newBuilder().url(moved).build()
+                })
+                .build()
+            val stateStore = store()
+
+            assertFailsWith<ProducerAuthenticationException> {
+                gateway(gatewayServer, stateStore, retrying).sendEncoded(frame)
+            }
+            assertEquals(2, gatewayServer.requestCount)
+            assertEquals(1, stateStore.reserve().pendingDropped)
+        }
+
+    // --- P2.2a: a refusal wrapped by caller code stays a refusal ----------
+
+    private fun wrappingRewriter(target: MockWebServer, keepCause: Boolean): OkHttpClient =
+        OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val request = chain.request()
+                if (!request.url.encodedPath.endsWith("/frames/ingest")) return@Interceptor chain.proceed(request)
+                val moved = request.url.newBuilder().host(target.hostName).port(target.port).build()
+                try {
+                    chain.proceed(request.newBuilder().url(moved).build())
+                } catch (exc: IOException) {
+                    throw if (keepCause) IOException("wrapped by caller", exc) else IOException("flattened by caller")
+                }
+            })
+            .build()
+
+    private fun assertWrappedRefusal(keepCause: Boolean) =
+        withServers { gatewayServer, elsewhere ->
+            elsewhere.enqueue(acceptedReceipt())
+            gatewayServer.enqueue(capabilities())
+            val stateStore = store()
+
+            val error = assertFailsWith<ProducerProtocolException> {
+                gateway(gatewayServer, stateStore, wrappingRewriter(elsewhere, keepCause)).sendEncoded(frame)
+            }
+
+            assertTrue(error.cause is GatewayOriginRefusedException, error.toString())
+            assertEquals(0, elsewhere.requestCount)
+            assertEquals(1, stateStore.reserve().pendingDropped)
+        }
+
+    @Test
+    fun aRefusalWrappedWithItsCauseIsStillAProtocolError() = assertWrappedRefusal(keepCause = true)
+
+    @Test
+    fun aRefusalFlattenedWithoutItsCauseIsStillAProtocolError() = assertWrappedRefusal(keepCause = false)
+
+    @Test
+    fun aGenuineOutageIsStillUnavailableEvenWhenWrapped() =
+        withServers { gatewayServer, _ ->
+            gatewayServer.enqueue(capabilities())
+            val outage = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    if (chain.request().url.encodedPath.endsWith("/frames/ingest")) {
+                        throw IOException("wrapped by caller", java.net.ConnectException("Connection refused"))
+                    }
+                    chain.proceed(chain.request())
+                })
+                .build()
+            val stateStore = store()
+
+            val result = gateway(gatewayServer, stateStore, outage).sendEncoded(frame)
+
+            assertEquals(SendStatus.DROPPED_UNAVAILABLE, result.status)
+            assertEquals(1, stateStore.reserve().pendingDropped)
+        }
+
+    @Test
+    fun aGatewayThatIsDownIsUnavailableNotRefused() {
+        val gatewayServer = MockWebServer()
+        gatewayServer.start()
+        gatewayServer.enqueue(capabilities())
+        val client = gateway(gatewayServer)
+        client.fetchCapabilities()
+        gatewayServer.shutdown()
+
+        val result = client.sendEncoded(frame)
+
+        assertEquals(SendStatus.DROPPED_UNAVAILABLE, result.status)
+    }
 }

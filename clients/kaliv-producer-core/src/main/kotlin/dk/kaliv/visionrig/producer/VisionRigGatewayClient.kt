@@ -3,6 +3,7 @@ package dk.kaliv.visionrig.producer
 import java.io.IOException
 import java.net.Proxy
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
@@ -34,6 +35,7 @@ class VisionRigGatewayClient(
     private val baseUrl: HttpUrl
     private val bearerToken: String
     private val client: OkHttpClient
+    private val originGuard: GatewayOriginGuard
 
     private data class CapabilitySnapshot(
         val capabilities: ProducerCapabilities,
@@ -60,7 +62,8 @@ class VisionRigGatewayClient(
         }
         baseUrl = parsed
         bearerToken = token
-        this.client = pinnedToGateway(client, parsed)
+        originGuard = GatewayOriginGuard(parsed)
+        this.client = pinnedToGateway(client, originGuard)
         stateStore.recover()
     }
 
@@ -224,7 +227,7 @@ class VisionRigGatewayClient(
             .build()
 
         val response = try {
-            client.newCall(request).execute()
+            callGateway(request)
         } catch (exc: GatewayOriginRefusedException) {
             stateStore.markDropped(reservation.sequence)
             throw ProducerProtocolException(exc.message ?: "gateway origin refused", exc)
@@ -342,9 +345,30 @@ class VisionRigGatewayClient(
             throw ProducerProtocolException("invalid VisionRig " + label + " response", exc)
         }
 
+    /**
+     * Runs one call and decides on our own evidence whether the gateway origin
+     * guard refused it. Caller interceptors run inside the call and may wrap
+     * or flatten the guard's exception; the guard records the refusal for this
+     * thread, so a refusal stays a refusal whatever reaches us (review P2.2a).
+     */
+    private fun callGateway(request: Request): Response {
+        originGuard.beginCall()
+        try {
+            return client.newCall(request).execute()
+        } catch (exc: IOException) {
+            val refused = originGuard.refusalInCall()
+            if (refused != null && refused !== exc) {
+                refused.addSuppressed(exc)
+            }
+            throw refused ?: exc
+        } finally {
+            originGuard.endCall()
+        }
+    }
+
     private fun execute(request: Request) =
         try {
-            client.newCall(request).execute()
+            callGateway(request)
         } catch (exc: GatewayOriginRefusedException) {
             throw ProducerProtocolException(exc.message ?: "gateway origin refused", exc)
         } catch (exc: IOException) {
@@ -375,32 +399,43 @@ class VisionRigGatewayClient(
 
     companion object {
         /**
-         * The client every gateway call goes through, whether the caller passed
-         * one or not (VisionRig #181, review of #211).
+         * The client every gateway call goes through (VisionRig #181, reviews of
+         * #211). A frame is a camera image sent with the gateway's bearer token,
+         * so it must reach the configured gateway and nothing else.
          *
-         * A frame or SensorPacket is a camera image, sent with the gateway's
-         * bearer token. It must reach the configured gateway and nothing else:
+         * The transport is built here, from a fresh builder, not cloned from
+         * the caller's client. Everything that decides where bytes go, or makes
+         * extra requests, is therefore OkHttp's default and not the caller's:
+         * system DNS, the default socket factory, the platform's TLS trust and
+         * hostname verification, no authenticators, no cache. On top of that:
+         * no redirects, and no proxy ([Proxy.NO_PROXY] wins over any selector,
+         * the system one included).
          *
-         * - Redirects are switched off on the caller's client too. OkHttp keeps
-         *   method and body on 307/308, and a caller cannot switch them back on.
-         * - Proxies are switched off ([Proxy.NO_PROXY], which wins over any
-         *   proxy selector, the system one included). Over plain HTTP a proxy
-         *   would receive the frame and the token while the URL still names
-         *   the gateway, so a URL check alone cannot catch it.
-         * - The origin is checked twice: as the last application interceptor,
-         *   after any caller interceptor and before a connection is opened, so
-         *   a rewrite to an unreachable host is refused rather than reported as
-         *   an outage; and again as a network interceptor on the request that
-         *   actually goes on the wire.
+         * Taken from the caller's client, because none of them can move the
+         * destination: the timeouts, retry-on-connection-failure, the
+         * dispatcher (so an app can cancel calls) and its interceptors. Caller
+         * interceptors are fenced by [guard] twice: as the last application
+         * interceptor, before a connection is opened, and as the last network
+         * interceptor, on the request that goes on the wire (OkHttp only makes
+         * network interceptors keep host and port, not the scheme).
          */
-        internal fun pinnedToGateway(client: OkHttpClient, gateway: HttpUrl): OkHttpClient =
-            client.newBuilder()
+        internal fun pinnedToGateway(caller: OkHttpClient, guard: GatewayOriginGuard): OkHttpClient {
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(caller.connectTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+                .readTimeout(caller.readTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+                .writeTimeout(caller.writeTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+                .callTimeout(caller.callTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(caller.retryOnConnectionFailure)
+                .dispatcher(caller.dispatcher)
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .proxy(Proxy.NO_PROXY)
-                .addInterceptor(GatewayOriginGuard(gateway))
-                .addNetworkInterceptor(GatewayOriginGuard(gateway))
-                .build()
+            caller.interceptors.forEach { builder.addInterceptor(it) }
+            builder.addInterceptor(guard)
+            caller.networkInterceptors.forEach { builder.addNetworkInterceptor(it) }
+            builder.addNetworkInterceptor(guard)
+            return builder.build()
+        }
     }
 }
 
@@ -408,12 +443,26 @@ class VisionRigGatewayClient(
 class GatewayOriginRefusedException(message: String) : IOException(message)
 
 internal class GatewayOriginGuard(private val gateway: HttpUrl) : Interceptor {
+    // OkHttp runs a synchronous call's whole interceptor chain on the calling
+    // thread, so a thread-local scope is exactly one gateway call.
+    private val refusal = ThreadLocal<GatewayOriginRefusedException?>()
+
+    fun beginCall() = refusal.set(null)
+
+    fun refusalInCall(): GatewayOriginRefusedException? = refusal.get()
+
+    fun endCall() = refusal.remove()
+
     override fun intercept(chain: Interceptor.Chain): Response {
         val url = chain.request().url
         if (url.scheme != gateway.scheme || url.host != gateway.host || url.port != gateway.port) {
-            throw GatewayOriginRefusedException(
+            val refused = GatewayOriginRefusedException(
                 "VisionRig producer refused a request outside the configured gateway origin"
             )
+            if (refusal.get() == null) {
+                refusal.set(refused)
+            }
+            throw refused
         }
         return chain.proceed(chain.request())
     }
