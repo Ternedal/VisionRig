@@ -25,7 +25,7 @@ dependencies {
     implementation("androidx.camera:camera-core:1.7.0")
     implementation("androidx.camera:camera-camera2:1.7.0")
     implementation("androidx.camera:camera-lifecycle:1.7.0")
-    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.core:core-ktx:1.20.0")
 
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit5:2.5.0")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
