@@ -1,6 +1,12 @@
 # VisionRig
 
-_Documentation baseline: 2026-11-11 · 0.99.0 release-candidate / physical-qualification baseline._
+## Physical perception in Kaliv 2.0.23
+
+The [Kaliv V1 record](https://github.com/Ternedal/ModelRig/issues/2275#issuecomment-8117607579) dated 27 December 2026
+confirms the physical perception test for [this VisionRig revision](https://github.com/Ternedal/VisionRig/commit/1ea8c50ed0aa1e1cc3a6b249432c8549dea97c56).
+The result applies to that combination of hardware and software. Production
+activation remained off. A standalone VisionRig 1.0.0 release still has its own
+[qualification and promotion procedure](docs/RELEASE.md).
 
 VisionRig is Kaliv/ModelRig's dedicated visual-perception subsystem.
 
@@ -41,7 +47,7 @@ exact-head qualification (#182), interval-based heartbeat persistence with
 lifespan shutdown hooks (#184), dependency updates (#185–#198), and a documentation review (#199;
 open decisions and code findings in #200).
 
-Repository CI on current `main` covers and gates:
+Repository CI covers the following checks.
 - Python tests;
 - Kotlin producer-core tests;
 - Android producer build/unit tests;
@@ -53,7 +59,7 @@ qualification of an arbitrary SHA); promotion accepts only the `tests` workflow
 run, and requires its `test`, `kotlin-producer-core`, `android-producer` and
 `quest-producer` jobs.
 
-The remaining 1.0.0 promotion gate is intentionally external to CI: physical
+For standalone 1.0.0 promotion, physical
 qualification receipts from the target sensor/client hardware must be validated
 and bundled against the exact 0.99.0 candidate revision, then combined with the
 matching green main CI run through `visionrig-release-promote`.
